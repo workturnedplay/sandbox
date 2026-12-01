@@ -19,6 +19,7 @@ package main
 
 import (
 	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"os/exec"
@@ -34,12 +35,24 @@ import (
 
 // Common Windows VK codes for media keys (consumer page)
 var mediaKeys = map[uint16]string{
+	0xA6: "BROWSER_BACK",
+	0xA7: "BROWSER_FORWARD",
+	0xA8: "BROWSER_REFRESH",
+	0xA9: "BROWSER_STOP",
+	0xAA: "BROWSER_SEARCH",
+	0xAB: "BROWSER_FAVORITES",
+	0xAC: "BROWSER_HOME",
+	0xAD: "VOLUME_MUTE",
+	0xAE: "VOLUME_DOWN",
+	0xAF: "VOLUME_UP",
 	0xB0: "MEDIA_NEXT_TRACK",
 	0xB1: "MEDIA_PREV_TRACK",
 	0xB2: "MEDIA_STOP",
 	0xB3: "MEDIA_PLAY_PAUSE",
-	0xAE: "VOLUME_UP",
-	0xAF: "VOLUME_DOWN",
+	0xB4: "LAUNCH_MAIL",
+	0xB5: "LAUNCH_MEDIA_SELECT",
+	0xB6: "LAUNCH_APP1",
+	0xB7: "LAUNCH_APP2",
 }
 
 // Detection thresholds — tweak these
@@ -58,8 +71,28 @@ var (
 
 const WAIT_FOR_GLITCH_SECONDS = 10
 
+var (
+	// noReset (-noreset): observation mode, glitches are only logged, never reset, and it keeps running until Ctrl+C.
+	noReset bool
+	// logAllKeys (-allkeys): also log every non-media key event, to see whether the glitch emits any.
+	logAllKeys bool
+
+	// Hook thread only, see logKeyEvent.
+	lastLoggedKeyHookTimeMs uint32
+	haveLastLoggedKey       bool
+)
+
 func main() {
 	runtime.LockOSThread()
+	flag.BoolVar(&noReset, "noreset", false, "observation mode: only log (never reset the keyboard) and keep running until Ctrl+C")
+	flag.BoolVar(&logAllKeys, "allkeys", false, "also log every non-media key event (keylogger-like output, use only for diagnosing)")
+	flag.Parse()
+	if noReset {
+		fmt.Println("-noreset: observation mode, the keyboard will NOT be reset; press Ctrl+C to stop.")
+	}
+	if logAllKeys {
+		fmt.Println("-allkeys: logging ALL key events, including what you type!")
+	}
 	defer deinit()
 
 	fmt.Println("Razer Glitch Fixer starting... (must run as Administrator to usbreset the keyboard)")
@@ -74,6 +107,10 @@ func main() {
 	for {
 		select {
 		case <-timer.C:
+			if noReset {
+				timer.Reset(WAIT_FOR_GLITCH_SECONDS * time.Second) // observation mode never exits by itself
+				continue
+			}
 			logf("No glitches detected for %d seconds. Exiting...", WAIT_FOR_GLITCH_SECONDS)
 			goto finish
 		case <-glitchSignalChan:
@@ -162,9 +199,15 @@ func keyboardProc(nCode int32, wParam uintptr, lParam unsafe.Pointer) uintptr {
 		// Only process media/consumer keys we care about
 		name, isMedia := mediaKeys[vk]
 		if !isMedia {
+			if !logAllKeys {
+				goto next
+			}
+			name = "OTHER"
+		}
+		logKeyEvent(name, vk, wParam, kbd)
+		if !isMedia {
 			goto next
 		}
-		logf("Media key (down or up): %s (VK=0x%02X)", name, vk)
 
 		mutex.Lock()
 		now := time.Now()
@@ -194,6 +237,10 @@ func keyboardProc(nCode int32, wParam uintptr, lParam unsafe.Pointer) uintptr {
 
 			// Trigger reset (non-blocking from hook perspective)
 			go func() {
+				if noReset {
+					logf("-noreset given: NOT resetting the keyboard.")
+					return
+				}
 				if err := resetRazerKeyboardViaClassInstaller(); err != nil {
 					logf("Reset failed: %v", err)
 				} else {
@@ -210,6 +257,27 @@ func keyboardProc(nCode int32, wParam uintptr, lParam unsafe.Pointer) uintptr {
 
 next:
 	return wincoe.CallNextHookEx(0, nCode, wParam, uintptr(lParam)).R1
+}
+
+// logKeyEvent logs one key event with everything the hook knows about it: down or up, VK, scan code, the raw flags
+// (0x80 = LLKHF_UP, 0x01 = extended, 0x10 = injected) and the hook's own event timestamp in ms, which, unlike
+// the time.Now()-based prefix of the log line (quantized to the system timer tick), gives the real spacing between events.
+// Only ever called from the hook thread, which is why its state needs no locking.
+func logKeyEvent(name string, vk uint16, wParam uintptr, kbd *wincoe.KBDLLHOOKSTRUCT) {
+	kind := fmt.Sprintf("wParam=0x%X", wParam)
+	switch wParam {
+	case wincoe.WM_KEYDOWN, wincoe.WM_SYSKEYDOWN:
+		kind = "DOWN"
+	case wincoe.WM_KEYUP, wincoe.WM_SYSKEYUP:
+		kind = "UP"
+	}
+	since := "first logged event"
+	if haveLastLoggedKey {
+		since = fmt.Sprintf("+%dms since the previous logged event", kbd.Time-lastLoggedKeyHookTimeMs)
+	}
+	lastLoggedKeyHookTimeMs = kbd.Time
+	haveLastLoggedKey = true
+	logf("Key %-4s %s (VK=0x%02X scan=0x%02X flags=0x%02X hookTime=%dms, %s)", kind, name, vk, kbd.ScanCode, kbd.Flags, kbd.Time, since)
 }
 
 func logf(format string, args ...any) {
