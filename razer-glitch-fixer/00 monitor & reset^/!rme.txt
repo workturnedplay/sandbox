@@ -1,0 +1,9 @@
+this became part of winbollocks (and wincoe) since winbollocks v0.31.0
+
+also worth noting:
+"Bug fixed in the port: the standalone file labelled 0xAE as VOLUME_UP. 0xAE is VOLUME_DOWN and 0xAF is VOLUME_UP.
+Bugs fixed while porting the helpers:
+getDeviceDesc used required/2 as a slice length over a 512-byte buffer, which could read out of bounds. It now clamps to the buffer and uses a []uint16 buffer (alignment-safe).
+Enumeration treated any SetupDiEnumDeviceInfo failure as "end of list". It now distinguishes ERROR_NO_MORE_ITEMS from real errors.
+The enumeration loop is now bounded, and errors are no longer ignored.
+" by Claude Sonnet 5.5 High
