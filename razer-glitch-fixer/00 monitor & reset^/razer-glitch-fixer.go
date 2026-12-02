@@ -72,8 +72,10 @@ var (
 const WAIT_FOR_GLITCH_SECONDS = 10
 
 var (
-	// noReset (-noreset): observation mode, glitches are only logged, never reset, and it keeps running until Ctrl+C.
+	// noReset (-noreset): observation mode, glitches are only logged, never reset.
 	noReset bool
+	// noExit (-noexit): keep running until Ctrl+C instead of exiting after WAIT_FOR_GLITCH_SECONDS without a glitch.
+	noExit bool
 	// logAllKeys (-allkeys): also log every non-media key event, to see whether the glitch emits any.
 	logAllKeys bool
 
@@ -84,11 +86,15 @@ var (
 
 func main() {
 	runtime.LockOSThread()
-	flag.BoolVar(&noReset, "noreset", false, "observation mode: only log (never reset the keyboard) and keep running until Ctrl+C")
+	flag.BoolVar(&noReset, "noreset", false, "observation mode: only log, never reset the keyboard")
+	flag.BoolVar(&noExit, "noexit", false, "keep running until Ctrl+C instead of exiting after a quiet period")
 	flag.BoolVar(&logAllKeys, "allkeys", false, "also log every non-media key event (keylogger-like output, use only for diagnosing)")
 	flag.Parse()
 	if noReset {
-		fmt.Println("-noreset: observation mode, the keyboard will NOT be reset; press Ctrl+C to stop.")
+		fmt.Println("-noreset: observation mode, the keyboard will NOT be reset.")
+	}
+	if noExit {
+		fmt.Println("-noexit: running until Ctrl+C.")
 	}
 	if logAllKeys {
 		fmt.Println("-allkeys: logging ALL key events, including what you type!")
@@ -96,7 +102,9 @@ func main() {
 	defer deinit()
 
 	fmt.Println("Razer Glitch Fixer starting... (must run as Administrator to usbreset the keyboard)")
-	fmt.Printf("Waiting %d seconds for glitch to happen.\n", WAIT_FOR_GLITCH_SECONDS)
+	if !noExit {
+		fmt.Printf("Waiting %d seconds for glitch to happen.\n", WAIT_FOR_GLITCH_SECONDS)
+	}
 
 	go hookWorker()
 
@@ -107,13 +115,16 @@ func main() {
 	for {
 		select {
 		case <-timer.C:
-			if noReset {
-				timer.Reset(WAIT_FOR_GLITCH_SECONDS * time.Second) // observation mode never exits by itself
+			if noExit {
+				timer.Reset(WAIT_FOR_GLITCH_SECONDS * time.Second) // -noexit never exits by itself
 				continue
 			}
 			logf("No glitches detected for %d seconds. Exiting...", WAIT_FOR_GLITCH_SECONDS)
 			goto finish
 		case <-glitchSignalChan:
+			if noExit {
+				continue // nothing to extend, it never exits by itself
+			}
 			logf("Glitch detected! Extending wait time by another %d seconds...", WAIT_FOR_GLITCH_SECONDS)
 			if !timer.Stop() {
 				select {
@@ -226,7 +237,7 @@ func keyboardProc(nCode int32, wParam uintptr, lParam unsafe.Pointer) uintptr {
 
 		// Threshold check — tune glitchThreshold & glitchWindow to avoid false positives
 		if count >= glitchThreshold {
-			logf("!!! GLITCH DETECTED: %s (VK=0x%02X) pressed %d times in %.1fs",
+			logf("!!! GLITCH DETECTED: %s (VK=0x%02X) %d key events (downs+ups) in %.1fs",
 				name, vk, count, glitchWindow.Seconds())
 
 			// Signal main loop to reset idle timer
@@ -277,7 +288,8 @@ func logKeyEvent(name string, vk uint16, wParam uintptr, kbd *wincoe.KBDLLHOOKST
 	}
 	lastLoggedKeyHookTimeMs = kbd.Time
 	haveLastLoggedKey = true
-	logf("Key %-4s %s (VK=0x%02X scan=0x%02X flags=0x%02X hookTime=%dms, %s)", kind, name, vk, kbd.ScanCode, kbd.Flags, kbd.Time, since)
+	logf("Key %-4s %s (VK=0x%02X scan=0x%02X flags=0x%02X injected=%t extraInfo=0x%X hookTime=%dms, %s)", kind, name, vk, kbd.ScanCode, kbd.Flags,
+		kbd.Flags&wincoe.LLKHF_INJECTED != 0, kbd.DwExtraInfo, kbd.Time, since)
 }
 
 func logf(format string, args ...any) {
